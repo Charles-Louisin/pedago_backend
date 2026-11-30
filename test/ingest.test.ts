@@ -146,3 +146,18 @@ test("consolidation : unités et leçons en double fusionnées, casse réparée,
   assert.deepEqual(ens.sourceRefs[0].pages, [10, 12]);
   assert.equal(ens.objectives.length, 2, "objectifs réunis");
 });
+
+test("réponse du modèle : leçons incomplètes écartées sans faire échouer le passage", async () => {
+  const { lenientGroups } = await import("../src/ai/ingest.js");
+  const groups = lenientGroups({
+    groups: [
+      { subject: "Mathématiques", classes: ["CE1"], path: [{ kind: "unit", title: "Unité 1" }, { kind: "unit", title: null }], lessons: [{ title: "Les ensembles", objectives: null }, { title: null }, { title: "Calcul", pages: [3] }] },
+      { subject: null, classes: ["CE1"], lessons: [{ title: "Orpheline" }] },
+      { subject: "Sciences", classes: ["CE2"], lessons: [{ title: null }] },
+    ],
+  });
+  assert.equal(groups.length, 1, "groupe sans matière ou sans leçon valide écarté");
+  assert.deepEqual(groups[0].lessons.map((l) => l.title), ["Les ensembles", "Calcul"]);
+  assert.equal(groups[0].path.length, 1, "niveau de chemin vide écarté");
+  assert.throws(() => lenientGroups({ nothing: [] }));
+});

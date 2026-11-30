@@ -92,8 +92,18 @@ const PALETTE = ["#0B7A4B", "#2F6FED", "#1A9E8F", "#C77700", "#7B4FD6", "#B5452B
 const identifySchema = z.object({
   isCurriculum: z.boolean(),
   subsystem: z.enum(["francophone", "anglophone"]).nullish(),
-  classes: z.array(z.string()).nullish().transform((v) => v ?? []),
-  subjects: z.array(z.object({ name: z.string().trim().min(2).max(120) })).max(30).nullish().transform((v) => v ?? []),
+  // Éléments vides ou mal formés écartés un à un (jamais d'échec pour une seule matière sans nom).
+  classes: z.array(z.unknown()).nullish().transform((v) => (v ?? []).filter((c): c is string => typeof c === "string")),
+  subjects: z
+    .array(z.unknown())
+    .nullish()
+    .transform((v) =>
+      (v ?? [])
+        .map((s) => (s && typeof s === "object" ? (s as { name?: unknown }).name : null))
+        .filter((n): n is string => typeof n === "string" && n.trim().length >= 2)
+        .slice(0, 30)
+        .map((n) => ({ name: n.trim().slice(0, 120) }))
+    ),
   containsPreparationMethod: z.boolean().nullish(),
   version: z.string().trim().max(60).nullish(),
   warnings: z.array(z.string().max(300)).max(10).nullish().transform((v) => v ?? []),
@@ -155,6 +165,33 @@ const groupSchema = z.object({
     )
     .max(80),
 });
+
+/**
+ * Lecture tolérante de la réponse : un élément incomplet (leçon sans titre, niveau de chemin vide, groupe sans
+ * matière) est écarté, sans faire échouer tout le passage. Le reste est gardé tel quel.
+ */
+export function lenientGroups(raw: unknown): z.infer<typeof groupSchema>["groups"] {
+  const groupsIn = raw && typeof raw === "object" && Array.isArray((raw as { groups?: unknown }).groups) ? (raw as { groups: unknown[] }).groups : null;
+  if (!groupsIn) throw new Error("Réponse du modèle sans liste de leçons");
+  const head = z.object({ subject: z.string().trim().min(2).max(120), classes: z.array(z.string()).min(1) });
+  const lesson = groupSchema.shape.groups.element.shape.lessons.element;
+  const out: z.infer<typeof groupSchema>["groups"] = [];
+  for (const g of groupsIn.slice(0, 80)) {
+    const h = head.safeParse(g);
+    if (!h.success) continue;
+    const r = g as { path?: unknown; lessons?: unknown };
+    const path = (Array.isArray(r.path) ? r.path : []).flatMap((p) => {
+      const x = pathItem.safeParse(p);
+      return x.success ? [x.data] : [];
+    }).slice(0, 4);
+    const lessons = (Array.isArray(r.lessons) ? r.lessons : []).flatMap((l) => {
+      const x = lesson.safeParse(l);
+      return x.success ? [x.data] : [];
+    }).slice(0, 120);
+    if (lessons.length) out.push({ subject: h.data.subject, classes: h.data.classes, path, lessons });
+  }
+  return out;
+}
 
 /** Réponse illisible parce que coupée (limite de longueur du modèle) : le passage doit être redécoupé. */
 class TooLongError extends Error {}
@@ -223,8 +260,7 @@ Réponds UNIQUEMENT en JSON : {"groups":[{"subject":"…","classes":["…"],"pat
     } catch {
       throw new TooLongError("Réponse coupée");
     }
-    const g = groupSchema.parse(raw);
-    return g.groups.flatMap((grp) =>
+    return lenientGroups(raw).flatMap((grp) =>
       grp.lessons.map(({ pages, ...lesson }) => ({ classes: grp.classes, subject: grp.subject, path: grp.path, lesson, pages }))
     );
   } catch (err) {
