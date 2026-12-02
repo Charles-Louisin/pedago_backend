@@ -46,9 +46,9 @@ export const env = {
   openrouterApiKey: str("OPENROUTER_API_KEY"),
   openrouterBaseUrl: str("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").replace(/\/$/, ""),
   /** Modèles par rôle du pipeline : à choisir après comparaison sur un jeu de tests réel. */
-  aiModelClassify: str("AI_MODEL_CLASSIFY", "google/gemini-2.5-flash"),
-  aiModelExtract: str("AI_MODEL_EXTRACT", "google/gemini-2.5-flash"),
-  aiModelWrite: str("AI_MODEL_WRITE", "anthropic/claude-sonnet-4.5"),
+  aiModelClassify: str("AI_MODEL_CLASSIFY", "google/gemini-3.5-flash-lite"),
+  aiModelExtract: str("AI_MODEL_EXTRACT", "google/gemini-3.5-flash-lite"),
+  aiModelWrite: str("AI_MODEL_WRITE", "anthropic/claude-haiku-5.5"),
   aiModelReview: str("AI_MODEL_REVIEW", "openai/gpt-5-mini"),
   /** Illustrations des fiches (image générée, sans texte dedans). */
   aiModelImage: str("AI_MODEL_IMAGE", "google/gemini-2.5-flash-image"),

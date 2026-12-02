@@ -82,7 +82,8 @@ export async function chat(input: ChatInput) {
     );
     const text: string = body.choices?.[0]?.message?.content ?? "";
     if (!text) throw new Error("Réponse vide du modèle");
-    return { text, cost };
+    // "length" : la réponse a été coupée à max_tokens (contenu incomplet).
+    return { text, cost, finishReason: String(body.choices?.[0]?.finish_reason ?? body.choices?.[0]?.native_finish_reason ?? "") };
   } catch (err) {
     log = { ...log, ok: false, error: (err as Error).message.slice(0, 500) };
     throw err;

@@ -43,6 +43,8 @@ export const generateParams = z.object({
   sourceIds: z.array(z.string().regex(/^[a-f\d]{24}$/i)).max(5).default([]),
   /** Si vrai, une ressource existante avec la même clé est régénérée (demande explicite d'un relecteur). */
   force: z.boolean().default(false),
+  /** Modèle de rédaction de cette génération (production moins chère) ; absent : AI_MODEL_WRITE. */
+  model: z.string().regex(/^[a-z0-9._-]+\/[a-z0-9._:-]+$/i).max(80).optional(),
 });
 
 export const buildLibraryParams = z.object({
@@ -53,6 +55,8 @@ export const buildLibraryParams = z.object({
   difficulties: z.array(z.enum(DIFFICULTIES)).min(1).max(3).default(["standard"]),
   term: z.number().int().min(1).max(3).optional(),
   perJobBudgetUsd: z.number().min(0.05).max(10).default(0.5),
+  /** Modèle de rédaction des générations lancées par cette construction. */
+  writeModel: z.string().regex(/^[a-z0-9._-]+\/[a-z0-9._:-]+$/i).max(80).optional(),
 });
 
 export const extractParams = z.object({
@@ -160,8 +164,11 @@ const handlers: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
     const excerpts = await sourceExcerpts(sourceIds);
     // Méthode de préparation officielle : déjà analysée, rangée et validée en base (jamais le texte brut du guide).
     const method = await methodFor({ subsystem: node.subsystem, classLevel: node.classLevel, subjectCode: node.subjectCode, type: p.type });
+    // Unité (centre d'intérêt) de la leçon : une même leçon revient dans plusieurs unités, chacune avec son thème.
+    const unit = node.parentId ? await CurriculumNode.findById(node.parentId).select("title label kind").lean() : null;
     return {
       output: {
+        unitTitle: unit && unit.kind !== "lesson" ? [unit.label, unit.title].filter(Boolean).join(" — ").slice(0, 200) : null,
         method: method ? { id: String(method._id), version: method.version, title: method.title, brief: methodBrief(method), layout: method.layout, steps: method.steps } : null,
         subsystem: node.subsystem,
         classLevel: node.classLevel,
@@ -180,12 +187,14 @@ const handlers: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
   async write({ job, outputs }) {
     const p = generateParams.parse(job.params);
     const c = outputs.load_context;
-    const { text } = await chat({
+    const { text, finishReason } = await chat({
       jobId: String(job._id),
       step: "write",
-      model: env.aiModelWrite,
+      model: p.model ?? env.aiModelWrite,
       promptVersion: WRITE_V1.version,
       json: true,
+      // Une fiche complète (déroulement, exercices, évaluation, corrigés) dépasse souvent 6 000 jetons.
+      maxTokens: 16_000,
       messages: [
         { role: "system", content: WRITE_V1.system },
         {
@@ -196,6 +205,7 @@ const handlers: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
             classLevel: c.classLevel,
             subjectName: c.subjectName,
             lessonTitle: c.lessonTitle,
+            unitTitle: c.unitTitle ?? null,
             objectives: c.objectives,
             durationMin: c.durationMin,
             difficulty: p.difficulty,
@@ -207,6 +217,8 @@ const handlers: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
         },
       ],
     });
+    // Réponse coupée à la limite de jetons : jamais enregistrée (exercices et évaluation manqueraient).
+    if (finishReason === "length" || finishReason === "max_tokens") throw new Error("Réponse tronquée : la fiche dépasse la limite de jetons");
     const parsed = parseJson<{ title: string; summary?: string; content: unknown; usedSourcePages?: { sourceRef: string; pages: number[] }[] }>(text);
     const content = lessonContentSchema.parse(parsed.content);
     return { output: { title: String(parsed.title || c.lessonTitle).slice(0, 240), summary: parsed.summary?.slice(0, 600), content, usedSourcePages: parsed.usedSourcePages ?? [] } };
@@ -434,7 +446,7 @@ const handlers: Record<string, (ctx: StepCtx) => Promise<StepResult>> = {
           if (docs.length >= env.aiMaxJobsPerBuild) break;
           docs.push({
             kind: "generate_resource",
-            params: { nodeId, type, difficulty, illustrationLevel: "simple", sourceIds: [], force: false },
+            params: { nodeId, type, difficulty, illustrationLevel: "simple", sourceIds: [], force: false, ...(p.writeModel ? { model: p.writeModel } : {}) },
             steps: STEPS.generate_resource.map((name) => ({ name })),
             budgetUsd: p.perJobBudgetUsd,
             createdBy: job.createdBy,

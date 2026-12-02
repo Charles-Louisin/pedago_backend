@@ -33,6 +33,8 @@ export const WRITE_V1 = {
     classLevel: string;
     subjectName: string;
     lessonTitle: string;
+    /** Unité / centre d'intérêt de la leçon (thème des exemples). */
+    unitTitle?: string | null;
     objectives: string[];
     durationMin: number;
     difficulty: string;
@@ -43,7 +45,7 @@ export const WRITE_V1 = {
     method?: string | null;
   }) => `Rédige une ressource de type "${args.type}" en ${args.language === "fr" ? "français" : "anglais"}.
 Classe : ${args.classLevel} (${args.subsystem}). Matière : ${args.subjectName}.
-Leçon : ${args.lessonTitle}. Durée : ${args.durationMin} min.
+Leçon : ${args.lessonTitle}. Durée : ${args.durationMin} min.${args.unitTitle ? `\nUnité d'apprentissage : ${args.unitTitle}. Situe la situation-problème, les exemples et les exercices dans le thème de cette unité (la même leçon revient dans d'autres unités avec un autre thème).` : ""}
 Objectifs du référentiel : ${args.objectives.map((o) => `\n- ${o}`).join("")}
 Difficulté : ${args.difficulty} (easy = progressif et vocabulaire simple, standard = niveau attendu, advanced = résolution de problèmes).
 Illustrations : ${args.illustrationLevel} (décris chaque illustration en une phrase dans le champ "illustration" d'un exercice si utile).
