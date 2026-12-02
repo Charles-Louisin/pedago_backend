@@ -2,7 +2,7 @@ import mongoose, { Schema } from "mongoose";
 import { DIFFICULTIES, ILLUSTRATION_LEVELS, RESOURCE_STATUSES, RESOURCE_TYPES } from "./domain.js";
 
 const assetSchema = new Schema(
-  { url: String, key: String, sizeBytes: Number, sha256: String, generatedAt: Date, contentVersion: Number },
+  { url: String, key: String, sizeBytes: Number, sha256: String, generatedAt: Date, contentVersion: Number, renderVersion: Number },
   { _id: false }
 );
 
@@ -46,7 +46,8 @@ const resourceSchema = new Schema(
     approvedBy: { type: Schema.Types.ObjectId, ref: "User" },
     approvedAt: Date,
     publishedAt: Date,
-    assets: { pdf: assetSchema, docx: assetSchema },
+    /** pdf/docx : fiche (ou épreuve pour une évaluation) ; evaluation : sujet de l'élève ; answerKey : corrigé et barème. */
+    assets: { pdf: assetSchema, docx: assetSchema, evaluation: assetSchema, answerKey: assetSchema },
   },
   { timestamps: true, minimize: false }
 );

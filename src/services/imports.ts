@@ -9,6 +9,7 @@ import { parseProgression } from "./curriculum.js";
 import type { PrepContent } from "./prep-text.js";
 import { lenientLayout, parsePrepText, prepLayoutSchema, SECTION_KEYS, type PrepImage, type PrepLayout } from "./layout.js";
 import { imageSize, readFicheLook } from "./fiche-look.js";
+import { EXAM_PROMPT, lenientExamLayout, parseExamText, type ExamLayout } from "./exam-layout.js";
 import { storeFile } from "./storage.js";
 
 /**
@@ -291,3 +292,62 @@ class AiNotConfiguredErrorHttp extends HttpError {
 }
 
 export { AiNotConfiguredError };
+
+/* ───────── Modèle d'épreuve de l'enseignant (une de ses évaluations, PDF ou photo) ───────── */
+
+/**
+ * Relève la mise en page d'une épreuve : IA si elle est configurée (photo, scan ou PDF), sinon lecture du texte
+ * d'un PDF tapé. Le document d'origine est conservé. Rien n'est enregistré dans le profil : l'app le fait ensuite.
+ */
+export async function analyzeExamModel(o: { teacherId: string; buffer: Buffer; name?: string }) {
+  if (o.buffer.length > IMPORT_MAX_BYTES) throw new HttpError(413, "FILE_TOO_LARGE", "Fichier trop lourd (10 Mo maximum)");
+  const mime = sniffMime(o.buffer);
+  if (!mime) throw new HttpError(415, "FILE_TYPE", "Formats acceptés : PDF, JPEG, PNG ou WebP");
+  const { text } = mime === "application/pdf" ? await pdfText(o.buffer) : { text: "" };
+  let layout: ExamLayout | null = null;
+  let source: "ai" | "text" = "text";
+  if (env.openrouterApiKey) {
+    source = "ai";
+    const job = await AiJob.create({
+      kind: "teacher_import",
+      status: "running",
+      params: { kind: "exam", mime, bytes: o.buffer.length },
+      steps: [{ name: "extract", status: "running", startedAt: new Date() }],
+      budgetUsd: IMPORT_BUDGET_USD,
+      createdBy: o.teacherId,
+      lockedBy: "api-import",
+      lockedUntil: new Date(Date.now() + 10 * 60_000),
+    });
+    const content: ChatMessage["content"] =
+      text.trim().length > 200
+        ? [{ type: "text", text: `Épreuve (texte extrait, une ligne par ligne du document) :\n<<<\n${text}\n>>>` }]
+        : mime === "application/pdf"
+          ? [{ type: "text", text: "Épreuve jointe." }, { type: "file", file: { filename: "epreuve.pdf", file_data: `data:application/pdf;base64,${o.buffer.toString("base64")}` } }]
+          : [{ type: "text", text: "Photo de l'épreuve jointe." }, { type: "image_url", image_url: { url: `data:${mime};base64,${o.buffer.toString("base64")}` } }];
+    try {
+      const out = await chat({ jobId: String(job._id), step: "extract", model: env.aiModelExtract, promptVersion: "exam-model-v1", json: true, temperature: 0, maxTokens: 3000, messages: [{ role: "system", content: EXAM_PROMPT }, { role: "user", content }] });
+      layout = lenientExamLayout(parseJson(out.text));
+      await AiJob.updateOne({ _id: job._id }, { status: "done", "steps.0.status": "done", "steps.0.finishedAt": new Date(), $unset: { lockedBy: 1, lockedUntil: 1 } });
+    } catch (err) {
+      await AiJob.updateOne({ _id: job._id }, { status: "failed", "steps.0.status": "failed", lastError: (err as Error).message?.slice(0, 500), $unset: { lockedBy: 1, lockedUntil: 1 } });
+      // L'IA indisponible n'empêche pas un PDF tapé d'être lu.
+      if (text.trim().length <= 20) {
+        if (err instanceof BudgetExceededError) throw new HttpError(503, "AI_BUDGET", "La lecture automatique est indisponible pour aujourd'hui. Réessaie demain ou envoie un PDF.");
+        throw new HttpError(502, "AI_FAILED", "La lecture automatique a échoué. Réessaie dans un instant.");
+      }
+      source = "text";
+    }
+  }
+  if (!layout && text.trim().length > 20) {
+    source = "text";
+    layout = parseExamText(text);
+  }
+  if (!layout) {
+    if (!env.openrouterApiKey && text.trim().length <= 20) throw new AiNotConfiguredErrorHttp();
+    throw new HttpError(422, "IMPORT_UNREADABLE", "Mise en page non reconnue. Essaie une photo plus nette ou un PDF.");
+  }
+  const ext = mime === "application/pdf" ? "pdf" : mime.split("/")[1];
+  const stored = await storeFile(`epreuve-source-${crypto.randomBytes(10).toString("hex")}.${ext}`, o.buffer, mime);
+  await TeacherUpload.create({ teacherId: o.teacherId, kind: "exam", url: stored.url, key: stored.key, name: o.name?.slice(0, 200), mime, sizeBytes: o.buffer.length, sha256: stored.sha256 });
+  return { kind: "exam" as const, source, layout };
+}

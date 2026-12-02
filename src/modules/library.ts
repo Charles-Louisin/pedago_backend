@@ -5,7 +5,8 @@ import { ALL_CLASS_LEVELS, CurriculumNode, DIFFICULTIES, LessonInstance, RESOURC
 import { requireAuth, requireVerifiedEmail, type AuthedRequest } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { ah, badRequest, notFound } from "../utils/http-error.js";
-import { ensureExport, resourcePreview } from "../services/exports.js";
+import { DOC_PARTS, ensureExport, partsOf, resourcePreview, type DocPart } from "../services/exports.js";
+import { lessonContentSchema } from "../services/content-schema.js";
 import { isLocalDate } from "../utils/dates.js";
 import { getCalendar } from "../services/planning.js";
 
@@ -106,17 +107,27 @@ libraryRouter.get(
         pdf: r.assets?.pdf?.contentVersion === r.contentVersion ? r.assets.pdf : null,
         docx: r.assets?.docx?.contentVersion === r.contentVersion ? r.assets.docx : null,
       },
+      parts: (() => {
+        const c = lessonContentSchema.safeParse(r.content);
+        return c.success ? partsOf(r.type, c.data) : [];
+      })(),
     });
   })
 );
 
-/** Retourne l'URL du fichier PDF/Word (généré à la première demande, puis réutilisé). */
+/**
+ * Retourne l'URL du fichier PDF/Word (généré à la première demande, puis réutilisé).
+ * ?part=fiche (défaut) | evaluation (sujet de l'élève) | corrige (corrigé et barème) — ces deux derniers en PDF.
+ */
 libraryRouter.get(
   "/resources/:id/export/:format",
   ah(async (req, res) => {
     const format = req.params.format;
     if (format !== "pdf" && format !== "docx") throw badRequest("BAD_FORMAT", "Format pdf ou docx attendu");
-    const asset = await ensureExport(String(req.params.id), format);
+    const part = (typeof req.query.part === "string" ? req.query.part : "fiche") as DocPart;
+    if (!DOC_PARTS.includes(part)) throw badRequest("BAD_PART", "Partie fiche, evaluation ou corrige attendue");
+    if (part !== "fiche" && format !== "pdf") throw badRequest("BAD_FORMAT", "L'épreuve et le corrigé sont fournis en PDF");
+    const asset = await ensureExport(String(req.params.id), format, part);
     if (!asset) throw notFound("Ressource introuvable");
     res.json({ url: asset.url, sizeBytes: asset.sizeBytes, sha256: asset.sha256, contentVersion: asset.contentVersion });
   })

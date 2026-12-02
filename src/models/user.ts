@@ -73,6 +73,8 @@ const teacherProfileSchema = new Schema(
     ],
     /** Modèle de fiche de l'enseignant (relevé sur sa dernière fiche importée) : appliqué à toutes ses fiches. */
     prepLayout: { type: Schema.Types.Mixed, default: null },
+    /** Modèle d’épreuve de l’enseignant (relevé sur une de ses évaluations) : appliqué à ses évaluations et corrigés. */
+    examLayout: { type: Schema.Types.Mixed, default: null },
     preferences: {
       difficulty: { type: String, enum: ["easy", "standard", "advanced"], default: "standard" },
       illustrationLevel: { type: String, enum: ["simple", "standard", "detailed"], default: "simple" },

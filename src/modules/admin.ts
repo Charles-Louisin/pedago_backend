@@ -474,11 +474,11 @@ adminRouter.get(
 adminRouter.get(
   "/resources/:id/pdf",
   validate(z.object({ id: objectId }), "params"),
-  validate(z.object({ version: z.coerce.number().int().min(1).optional() }), "query"),
+  validate(z.object({ version: z.coerce.number().int().min(1).optional(), part: z.enum(["fiche", "evaluation", "corrige"]).default("fiche") }), "query"),
   ah(async (req, res) => {
     const r = await Resource.findById(req.params.id).lean();
     if (!r) throw notFound();
-    const version = (req.query as { version?: number }).version;
+    const { version, part } = req.query as { version?: number; part: "fiche" | "evaluation" | "corrige" };
     let subject: Parameters<typeof reviewPdf>[0] = r;
     if (version && version !== r.contentVersion) {
       const v = await ResourceVersion.findOne({ resourceId: r._id, contentVersion: version }).lean();
@@ -486,11 +486,12 @@ adminRouter.get(
       const snap = v.snapshot as Partial<typeof r>;
       subject = { ...r, ...snap, contentVersion: version, status: "ARCHIVED" };
     }
-    const data = await reviewPdf(subject);
+    const data = await reviewPdf(subject, part);
+    if (!data) throw notFound(part === "evaluation" ? "Cette ressource n'a pas d'évaluation" : "Rien à corriger dans cette ressource");
     // Trace de relecture : exigée pour approuver ou publier cette version.
-    await audit(req, "resource.pdf_view", String(r._id), { version: subject.contentVersion });
+    await audit(req, "resource.pdf_view", String(r._id), { version: subject.contentVersion, part });
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `inline; filename="ressource-${r._id}-v${subject.contentVersion}.pdf"`);
+    res.setHeader("Content-Disposition", `inline; filename="ressource-${r._id}${part === "fiche" ? "" : `-${part}`}-v${subject.contentVersion}.pdf"`);
     res.setHeader("Cache-Control", "private, no-store");
     res.send(data);
   })

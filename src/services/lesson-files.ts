@@ -37,7 +37,7 @@ async function contextOf(teacherId: string) {
     teacherName: user?.fullName ?? "",
     schoolName: profile.schoolName ?? "",
     layout: (profile.prepLayout as PrepLayout | null) ?? null,
-    layoutHash: crypto.createHash("sha256").update(JSON.stringify(profile.prepLayout ?? null) + (profile.schoolName ?? "") + (user?.fullName ?? "") + (lowInk ? "|eco" : "")).digest("hex").slice(0, 16),
+    layoutHash: crypto.createHash("sha256").update(JSON.stringify(profile.prepLayout ?? null) + JSON.stringify(profile.examLayout ?? null) + (profile.schoolName ?? "") + (user?.fullName ?? "") + (lowInk ? "|eco" : "")).digest("hex").slice(0, 16),
     defaults: { difficulty: prefs.difficulty ?? "standard", illustrationLevel: prefs.illustrationLevel ?? "simple", includeAnswers: true, instruction: null, illustration: null } as DocOptions,
   };
 }

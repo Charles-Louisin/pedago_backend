@@ -1,6 +1,6 @@
 import { Router } from "express";
 import multer from "multer";
-import { analyzeImport, IMPORT_MAX_BYTES } from "../services/imports.js";
+import { analyzeExamModel, analyzeImport, IMPORT_MAX_BYTES } from "../services/imports.js";
 import { z } from "zod";
 import { exportAccount } from "../services/account.js";
 import {
@@ -44,7 +44,7 @@ import { acceptLessonIllustration, createLessonIllustration, customizeLessonFile
 import { AiNotConfiguredError, BudgetExceededError } from "../ai/openrouter.js";
 import { lessonsFor, parseProgression, resetTeacherCurriculum, saveTeacherCurriculum, setCurriculumPosition } from "../services/curriculum.js";
 import { lessonUnits } from "../services/units.js";
-import { buildLessonDocument, composeLessonDoc, previewOf, type ComposeOptions } from "../services/exports.js";
+import { buildLessonDocument, composeLessonDoc, partPreviews, previewOf, type ComposeOptions } from "../services/exports.js";
 import { prepLayoutSchema, type PrepLayout } from "../services/layout.js";
 import { isStoredUrl } from "../services/storage.js";
 import { toMe } from "./auth.js";
@@ -895,6 +895,63 @@ teacherRouter.post(
   })
 );
 
+/* ───────────── Modèles de l'enseignant : sa fiche de préparation et son épreuve ───────────── */
+
+/** Ce qui est enregistré : de quoi afficher « modèle enregistré » et son titre. */
+function modelsOf(profile: { prepLayout?: unknown; examLayout?: unknown }) {
+  const prep = profile.prepLayout as PrepLayout | null;
+  const exam = profile.examLayout as { title?: string | null; itemLabel?: string } | null;
+  return {
+    prep: prep ? { title: prep.title ?? null, sections: prep.sections?.length ?? 0 } : null,
+    exam: exam ? { title: exam.title ?? null, itemLabel: exam.itemLabel ?? "Exercice" } : null,
+  };
+}
+
+teacherRouter.get(
+  "/models",
+  ah(async (req, res) => {
+    res.json(modelsOf(await profileOf(uid(req))));
+  })
+);
+
+/** Fiche ou épreuve de l'enseignant (PDF ou photo) : sa mise en page devient le modèle de ses documents. */
+teacherRouter.post(
+  "/models/:kind",
+  (req, res, next) =>
+    upload.single("file")(req, res, (err: unknown) => {
+      if (err) return next((err as { code?: string }).code === "LIMIT_FILE_SIZE" ? badRequest("FILE_TOO_LARGE", "Fichier trop lourd (10 Mo maximum)") : badRequest("UPLOAD_INVALID", "Envoi invalide"));
+      next();
+    }),
+  ah(async (req, res) => {
+    const kind = z.enum(["prep", "exam"]).safeParse(req.params.kind);
+    if (!kind.success) throw badRequest("MODEL_KIND", "Modèle inconnu");
+    const file = (req as typeof req & { file?: Express.Multer.File }).file;
+    if (!file) throw badRequest("FILE_REQUIRED", "Ajoute un PDF ou une photo");
+    if (kind.data === "exam") {
+      const out = await analyzeExamModel({ teacherId: uid(req), buffer: file.buffer, name: file.originalname });
+      await TeacherProfile.updateOne({ userId: uid(req) }, { examLayout: out.layout });
+    } else {
+      const out = await analyzeImport({ teacherId: uid(req), kind: "prep", buffer: file.buffer, name: file.originalname });
+      if (!out.layout?.sections?.length && !out.layout?.header?.length) throw new HttpError(422, "IMPORT_UNREADABLE", "Mise en page non reconnue. Essaie une photo plus nette ou un PDF.");
+      // Seules les images d'en-tête (logo, armoiries) font partie du modèle ; les dessins de la leçon d'origine non.
+      const headerImages = out.layout.images?.filter((i) => !i.anchor);
+      await TeacherProfile.updateOne({ userId: uid(req) }, { prepLayout: { ...out.layout, images: headerImages?.length ? headerImages : undefined } });
+    }
+    res.json(modelsOf(await profileOf(uid(req))));
+  })
+);
+
+/** Retire un modèle : la présentation par défaut reprend. */
+teacherRouter.delete(
+  "/models/:kind",
+  ah(async (req, res) => {
+    const kind = z.enum(["prep", "exam"]).safeParse(req.params.kind);
+    if (!kind.success) throw badRequest("MODEL_KIND", "Modèle inconnu");
+    await TeacherProfile.updateOne({ userId: uid(req) }, { [kind.data === "exam" ? "examLayout" : "prepLayout"]: null });
+    res.json(modelsOf(await profileOf(uid(req))));
+  })
+);
+
 teacherRouter.get(
   "/preps/:nodeId/preview",
   ah(async (req, res) => {
@@ -991,6 +1048,7 @@ async function composeOptions(req: AuthedRequest, body: z.infer<typeof documentO
     instruction: lesson.docOptions?.instruction ?? null,
     illustration: lesson.docOptions?.illustration?.url ? { url: lesson.docOptions.illustration.url, aspect: lesson.docOptions.illustration.aspect } : null,
     defaultLayout: (profile.prepLayout as PrepLayout | null) ?? null,
+    examLayout: profile.examLayout ?? null,
   };
 }
 
@@ -1160,15 +1218,19 @@ teacherRouter.post(
   "/lessons/:lessonId/preview",
   validate(documentOptions),
   ah(async (req, res) => {
-    const { doc, usedPrep, usedLibrary, usedLayout, adaptation } = await composeLessonDoc(await composeOptions(req as AuthedRequest, req.body));
-    res.json({ ...previewOf(doc), usedPrep, usedLibrary, usedLayout, adaptation, difficulty: doc.difficulty });
+    const opts = await composeOptions(req as AuthedRequest, req.body);
+    const { doc, usedPrep, usedLibrary, usedLayout, adaptation } = await composeLessonDoc(opts);
+    // Vignette et taille de l'épreuve et du corrigé : gardées avec l'aperçu dans le téléphone.
+    const parts = await partPreviews(doc, { school: opts.schoolName, teacher: opts.teacherName, date: opts.lesson.date });
+    res.json({ ...previewOf(doc), partPreviews: parts, usedPrep, usedLibrary, usedLayout, adaptation, difficulty: doc.difficulty });
   })
 );
 
 teacherRouter.post(
   "/lessons/:lessonId/document",
-  validate(documentOptions.extend({ format: z.enum(["pdf", "docx"]).default("pdf") })),
+  validate(documentOptions.extend({ format: z.enum(["pdf", "docx"]).default("pdf"), part: z.enum(["fiche", "evaluation", "corrige"]).default("fiche") })),
   ah(async (req, res) => {
-    res.json(await buildLessonDocument({ ...(await composeOptions(req as AuthedRequest, req.body)), format: req.body.format }));
+    if (req.body.part !== "fiche" && req.body.format !== "pdf") throw badRequest("BAD_FORMAT", "L'épreuve et le corrigé sont fournis en PDF");
+    res.json(await buildLessonDocument({ ...(await composeOptions(req as AuthedRequest, req.body)), format: req.body.format, part: req.body.part }));
   })
 );

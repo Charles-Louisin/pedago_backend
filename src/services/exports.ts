@@ -2,13 +2,16 @@ import PDFDocument from "pdfkit";
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from "docx";
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
-import { AdaptedContent, AiJob, CurriculumNode, GeneratedDocument, Resource, SourceDocument, TeacherPrep, CLASS_LABELS, type ClassLevel } from "../models/index.js";
+import { AdaptedContent, AiJob, CurriculumNode, GeneratedDocument, Resource, SourceDocument, Subject, TeacherPrep, CLASS_LABELS, type ClassLevel } from "../models/index.js";
+import { promptText, renderAnswerKeyPdf, renderEvaluationPdf, scaleOf, type ExamDoc } from "./exam-pdf.js";
+import { examLayoutSchema, itemName, type ExamLayout } from "./exam-layout.js";
 import { prepLayoutSchema, prepStyleSchema, type PrepImage, type PrepLayout, type PrepStyle } from "./layout.js";
 import { chat } from "../ai/openrouter.js";
 import { env } from "../config/env.js";
 import { z } from "zod";
 import { lessonContentSchema, type LessonContent } from "./content-schema.js";
 import { readStoredFile, storeFile } from "./storage.js";
+import { notFound } from "../utils/http-error.js";
 
 const TYPE_LABELS: Record<string, string> = {
   lesson_plan: "Fiche de préparation",
@@ -46,6 +49,8 @@ type Doc = {
   draftNote?: string;
   /** Impression économe en encre (réglage de l'enseignant) : pas d'aplats gris, traits plus clairs. */
   lowInk?: boolean;
+  /** Modèle d'épreuve de l'enseignant (ses évaluations et corrigés le suivent). */
+  examLayout?: ExamLayout | null;
 };
 
 export type Block = { heading: string; lines?: string[]; table?: string[][]; widths?: number[]; images?: PrepImage[] };
@@ -74,17 +79,13 @@ function stepsTable(c: LessonContent, columns: { key: string; label: string }[])
 }
 
 const bullets = (xs: string[]) => xs.map((o) => `• ${o}`);
-type Answerable = { answer?: string; explanation?: string };
-/** Lignes du corrigé : numéro tel qu'affiché dans chaque liste, exercices sans réponse sautés. */
-function answerLines(exercises: Answerable[], assessment: Answerable[] = []) {
-  const one = (items: Answerable[], prefix: string) =>
-    items.flatMap((e, i) => (e.answer?.trim() ? [`${prefix}${i + 1}. ${e.answer}${e.explanation ? ` — ${e.explanation}` : ""}`] : []));
-  const a = one(exercises, "");
-  const b = one(assessment, exercises.length ? "Évaluation " : "");
-  return [...a, ...b];
+/** Renvoi de la fiche vers l'épreuve séparée. */
+function evaluationPointer(c: LessonContent) {
+  const total = scaleOf(c.assessment).total;
+  return `Voir l'épreuve d'évaluation séparée : ${c.assessment.length} exercice${c.assessment.length > 1 ? "s" : ""}, noté${c.assessment.length > 1 ? "s" : ""} sur ${String(total).replace(".", ",")} points. Le corrigé et le barème sont dans un document à part, réservé à l'enseignant.`;
 }
 const exerciseItem = (e: { prompt: string; points?: number; illustration?: string }, i: number) =>
-  `${i + 1}. ${e.prompt}${e.points ? ` (${e.points} pts)` : ""}${e.illustration ? `\n    Illustration : ${e.illustration}` : ""}`;
+  `${i + 1}. ${promptText(e.prompt)}${e.points ? ` (${e.points} pts)` : ""}${e.illustration ? `\n    Illustration : ${e.illustration}` : ""}`;
 
 /** Document suivant le modèle de l'enseignant : ses rubriques, dans son ordre, avec ses intitulés. */
 function layoutSections(d: Doc, layout: PrepLayout): Block[] {
@@ -117,7 +118,8 @@ function layoutSections(d: Doc, layout: PrepLayout): Block[] {
         if (c.exercises.length) out.push({ heading, lines: c.exercises.map(exerciseItem) });
         break;
       case "assessment":
-        if (c.assessment.length) out.push({ heading, lines: c.assessment.map(exerciseItem) });
+        // L'évaluation est une épreuve à part (avec son corrigé) : la fiche y renvoie seulement.
+        if (c.assessment.length) out.push({ heading, lines: [evaluationPointer(c)] });
         break;
       case "notes":
         if (d.remarks) out.push({ heading, lines: d.remarks.split("\n") });
@@ -133,10 +135,6 @@ function layoutSections(d: Doc, layout: PrepLayout): Block[] {
     }
   }
   for (const x of d.extra ?? []) if (!usedExtra.has(x.label.toLowerCase()) && x.lines.length) out.push({ heading: x.label, lines: x.lines });
-  // Corrigé : seulement pour les listes affichées par le modèle, avec la numérotation de ces listes.
-  const shown = new Set((layout.sections ?? []).map((s) => s.key));
-  const lines = answerLines(shown.has("exercises") ? c.exercises : [], shown.has("assessment") ? c.assessment : []);
-  if (lines.length && d.includeAnswers !== false) out.push({ heading: "Corrigé", lines });
   return out;
 }
 
@@ -157,11 +155,9 @@ function sections(d: Doc): Block[] {
   if (c.writtenTrace) out.push({ heading: "Trace écrite", lines: [c.writtenTrace] });
   if (c.body) out.push({ heading: "Contenu", lines: c.body.split("\n") });
   const item = (e: { prompt: string; points?: number; illustration?: string }, i: number) =>
-    `${i + 1}. ${e.prompt}${e.points ? ` (${e.points} pts)` : ""}${e.illustration ? `\n    Illustration : ${e.illustration}` : ""}`;
+    `${i + 1}. ${promptText(e.prompt)}${e.points ? ` (${e.points} pts)` : ""}${e.illustration ? `\n    Illustration : ${e.illustration}` : ""}`;
   if (c.exercises.length) out.push({ heading: "Exercices d'application", lines: c.exercises.map(item) });
-  if (c.assessment.length) out.push({ heading: "Évaluation", lines: c.assessment.map(item) });
-  const answers = answerLines(c.exercises, c.assessment);
-  if (answers.length && d.includeAnswers !== false) out.push({ heading: "Corrigé", lines: answers });
+  if (c.assessment.length) out.push({ heading: "Évaluation", lines: [evaluationPointer(c)] });
   if (d.remarks) out.push({ heading: "Remarques", lines: d.remarks.split("\n") });
   if (c.lowResourceAlternatives.length)
     out.push({ heading: "Sans électricité ni matériel spécialisé", lines: c.lowResourceAlternatives.map((o) => `• ${o}`) });
@@ -455,11 +451,11 @@ async function renderDocx(d: Doc): Promise<Buffer> {
 const inFlight = new Map<string, Promise<unknown>>();
 
 /** Plusieurs enseignants demandant le même export en même temps partagent une seule génération. */
-export function ensureExport(resourceId: string, format: "pdf" | "docx") {
-  const key = resourceId + ":" + format;
+export function ensureExport(resourceId: string, format: "pdf" | "docx", part: DocPart = "fiche") {
+  const key = resourceId + ":" + format + ":" + part;
   let p = inFlight.get(key) as ReturnType<typeof generateExport> | undefined;
   if (!p) {
-    p = generateExport(resourceId, format).finally(() => inFlight.delete(key));
+    p = generateExport(resourceId, format, part).finally(() => inFlight.delete(key));
     inFlight.set(key, p);
   }
   return p;
@@ -486,37 +482,137 @@ async function resourceDoc(r: ResourceLike): Promise<Doc> {
   };
 }
 
+/* ───────── Trois documents séparés : fiche, épreuve d'évaluation, corrigé et barème ───────── */
+
+/** fiche : fiche de préparation (ou fiche d'exercices) sans réponses ; evaluation : sujet de l'élève ; corrige : corrigé et barème. */
+export type DocPart = "fiche" | "evaluation" | "corrige";
+export const DOC_PARTS: DocPart[] = ["fiche", "evaluation", "corrige"];
+/** Version du rendu : un changement de mise en page invalide les fichiers déjà générés. */
+const RENDER_VERSION = 2;
+
+async function subjectLabel(code: string) {
+  const s = await Subject.findOne({ code }).select("name").lean();
+  return s?.name ?? SUBJECT_LABELS[code] ?? code;
+}
+
+/** Épreuve d'une ressource : ses questions d'évaluation (les exercices pour une ressource « évaluation » qui n'a que ceux-là). */
+function examOf(d: Doc, subject: string, extra: Partial<ExamDoc> = {}): ExamDoc {
+  const c = d.content;
+  const fromExercises = !c.assessment.length && d.type === "assessment";
+  return {
+    title: d.title,
+    classLabel: CLASS_LABELS[d.classLevel as ClassLevel] ?? d.classLevel,
+    subjectLabel: subject,
+    durationMin: d.type === "assessment" ? c.generalInfo?.durationMin ?? null : null,
+    competency: c.competency ?? null,
+    items: fromExercises ? c.exercises : c.assessment,
+    // Les exercices d'application de la fiche n'ont plus leurs réponses sur la fiche : elles vont au corrigé.
+    // (une ressource « évaluation » n'a pas de fiche : ses exercices éventuels ne sont donnés à personne).
+    practice: d.type === "assessment" ? [] : c.exercises.filter((e) => e.answer?.trim()),
+    sources: d.sources,
+    draftNote: d.draftNote,
+    lowInk: d.lowInk,
+    layout: d.examLayout ?? null,
+    ...extra,
+  };
+}
+
+/** Rend une partie ; null si la ressource n'a rien pour cette partie (pas d'évaluation, rien à corriger). */
+export async function renderPart(d: Doc, part: DocPart, format: "pdf" | "docx" = "pdf", extra: Partial<ExamDoc> = {}): Promise<Buffer | null> {
+  // Une ressource « évaluation » a pour document principal l'épreuve elle-même.
+  const p = part === "fiche" && d.type === "assessment" && format === "pdf" ? "evaluation" : part;
+  if (p === "fiche") return format === "pdf" ? renderPdf(d) : renderDocx(d);
+  if (format !== "pdf") return null;
+  const exam = examOf(d, await subjectLabel(d.subjectCode), extra);
+  if (p === "evaluation") return exam.items.length ? renderEvaluationPdf(exam) : null;
+  return exam.items.length || exam.practice?.length ? renderAnswerKeyPdf(exam) : null;
+}
+
+/** Parties disponibles pour un contenu donné (pour afficher les bons boutons). */
+export function partsOf(type: string, content: LessonContent): DocPart[] {
+  const hasEval = content.assessment.length > 0 || (type === "assessment" && content.exercises.length > 0);
+  const hasKey = hasEval || (type !== "assessment" && content.exercises.some((e) => e.answer?.trim()));
+  return [...(type === "assessment" ? [] : (["fiche"] as DocPart[])), ...(hasEval ? (["evaluation"] as DocPart[]) : []), ...(hasKey ? (["corrige"] as DocPart[]) : [])];
+}
+
 /**
  * Relecture : le PDF exact que recevront les enseignants, pour n'importe quel statut (brouillon, en relecture…).
  * Tant qu'il n'est pas publié, chaque page porte la mention « À valider ».
  */
-export async function reviewPdf(r: ResourceLike) {
+export async function reviewPdf(r: ResourceLike, part: DocPart = "fiche") {
   const doc = await resourceDoc(r);
   if (r.status !== "PUBLISHED") doc.draftNote = `À VALIDER — ${r.status ?? "brouillon"} · version ${r.contentVersion} · ne pas diffuser`;
-  return renderPdf(doc);
+  return renderPart(doc, part);
 }
 
 /** Aperçu (blocs) d'une ressource de la bibliothèque : même rendu que le PDF. */
 export async function resourcePreview(r: ResourceLike) {
-  return previewOf(await resourceDoc(r));
+  const doc = await resourceDoc(r);
+  return { ...previewOf(doc), partPreviews: await partPreviews(doc) };
 }
 
-async function generateExport(resourceId: string, format: "pdf" | "docx") {
+/** Première page simplifiée d'une épreuve ou d'un corrigé (vignette dans l'app). */
+function examPreview(exam: ExamDoc, part: "evaluation" | "corrige") {
+  const scale = scaleOf(exam.items, exam.layout?.scoreTotal ?? 20);
+  const pts = (n: number) => `${String(n).replace(".", ",")} pt${n > 1 ? "s" : ""}`;
+  const fill = (t: string) => t.replace(/\{subject\}/gi, exam.subjectLabel).replace(/\{class\}/gi, exam.classLabel).replace(/\{term\}/gi, "……");
+  const evalTitle = exam.layout?.title ? fill(exam.layout.title) : `ÉVALUATION DE ${exam.subjectLabel.toUpperCase()}`;
+  const meta: [string, string][] = [
+    ["Classe", exam.classLabel],
+    ["Total", `${String(scale.total).replace(".", ",")} points`],
+  ];
+  if (part === "evaluation")
+    return {
+      kicker: null,
+      title: evalTitle,
+      subtitle: exam.title,
+      meta: [...meta, ["Nom et prénom(s)", ""], ["Note", `… / ${String(scale.total).replace(".", ",")}`]] as [string, string][],
+      blocks: exam.items.slice(0, 6).map((it, i) => ({ heading: `${itemName(exam.layout, i)} (${pts(scale.points[i])})`, lines: [promptText(it.prompt)] })),
+    };
+  const rows = exam.items.slice(0, 8).map((it, i) => [`Ex. ${i + 1}`, it.answer?.trim() || "—", pts(scale.points[i])]);
+  return {
+    kicker: null,
+    title: `CORRIGÉ ET BARÈME — ${exam.subjectLabel.toUpperCase()}`,
+    subtitle: exam.title,
+    meta,
+    blocks: rows.length
+      ? [{ heading: "Corrigé de l'évaluation", table: [["N°", "Réponse attendue", "Barème"], ...rows], widths: [60, 343, 80] }]
+      : [{ heading: "Corrigé des exercices", lines: (exam.practice ?? []).slice(0, 8).map((p, i) => `${i + 1}. ${p.answer}`) }],
+  };
+}
+
+/** Vignette et taille du PDF de l'épreuve et du corrigé, pour les afficher avant téléchargement. */
+export async function partPreviews(d: Doc, extra: Partial<ExamDoc> = {}) {
+  const out: Partial<Record<"evaluation" | "corrige", ReturnType<typeof examPreview> & { sizeBytes: number }>> = {};
+  const parts = partsOf(d.type, d.content).filter((p): p is "evaluation" | "corrige" => p !== "fiche");
+  if (!parts.length) return out;
+  const exam = examOf(d, await subjectLabel(d.subjectCode), extra);
+  for (const p of parts) {
+    const buf = await renderPart(d, p, "pdf", extra);
+    if (buf) out[p] = { ...examPreview(exam, p), sizeBytes: buf.length };
+  }
+  return out;
+}
+
+async function generateExport(resourceId: string, format: "pdf" | "docx", part: DocPart = "fiche") {
   const r = await Resource.findById(resourceId);
   if (!r || r.status !== "PUBLISHED") return null;
-  const existing = r.assets?.[format];
-  if (existing?.url && existing.contentVersion === r.contentVersion) return existing;
+  const slot = part === "fiche" ? format : part === "evaluation" ? "evaluation" : "answerKey";
+  const existing = r.assets?.[slot];
+  if (existing?.url && existing.contentVersion === r.contentVersion && existing.renderVersion === RENDER_VERSION) return existing;
 
   const doc = await resourceDoc(r);
-  const data = format === "pdf" ? await renderPdf(doc) : await renderDocx(doc);
+  const data = await renderPart(doc, part, format);
+  if (!data) return null;
+  const suffix = part === "evaluation" ? "-evaluation" : part === "corrige" ? "-corrige" : "";
   const slug = r.title.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
   const stored = await storeFile(
-    `${slug}-v${r.contentVersion}.${format}`,
+    `${slug}${suffix}-v${r.contentVersion}.${format}`,
     data,
     format === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   );
-  const asset = { ...stored, generatedAt: new Date(), contentVersion: r.contentVersion };
-  await Resource.updateOne({ _id: r._id }, { [`assets.${format}`]: asset });
+  const asset = { ...stored, generatedAt: new Date(), contentVersion: r.contentVersion, renderVersion: RENDER_VERSION };
+  await Resource.updateOne({ _id: r._id }, { [`assets.${slot}`]: asset });
   return asset;
 }
 
@@ -551,6 +647,8 @@ export type ComposeOptions = {
   illustration?: { url: string; aspect?: number | null } | null;
   /** Impression économe en encre (préférence de l'enseignant). */
   lowInk?: boolean;
+  /** Modèle d'épreuve de l'enseignant (profil) ; absent : présentation PEDAGO. */
+  examLayout?: unknown;
 };
 
 export type Adaptation = "not_needed" | "library" | "ai" | "unavailable";
@@ -725,6 +823,7 @@ export async function composeLessonDoc(o: ComposeOptions) {
       ];
   const doc: Doc = {
     lowInk: o.lowInk ?? false,
+    examLayout: o.examLayout ? examLayoutSchema.safeParse(o.examLayout).data ?? null : null,
     title: node.title,
     type: "lesson_plan",
     classLevel: o.lesson.classLevel,
@@ -746,19 +845,23 @@ export async function composeLessonDoc(o: ComposeOptions) {
 /** Aperçu : exactement les blocs que le PDF dessinera (même titre, même en-tête, mêmes rubriques). */
 export function previewOf(doc: Doc) {
   const head = headOf(doc);
-  return { ...head, meta: doc.meta ?? [], blocks: blocksOf(doc), style: styleOf(doc), images: headerImages(doc) };
+  // parts : documents séparés disponibles (fiche, épreuve, corrigé) — l’app affiche un onglet par document.
+  return { ...head, meta: doc.meta ?? [], blocks: blocksOf(doc), style: styleOf(doc), images: headerImages(doc), parts: partsOf(doc.type, doc.content) };
 }
 
-export async function buildLessonDocument(o: ComposeOptions & { format: "pdf" | "docx"; fingerprint?: string }) {
-  const { doc, node, usedPrep, usedLibrary, usedLayout, adaptation } = await composeLessonDoc(o);
-  const data = o.format === "pdf" ? await renderPdf(doc) : await renderDocx(doc);
+export async function buildLessonDocument(o: ComposeOptions & { format: "pdf" | "docx"; fingerprint?: string; part?: DocPart }) {
+  const part = o.part ?? "fiche";
+  // Le corrigé d'une séance a toujours ses réponses, quel que soit le réglage de la fiche.
+  const { doc, node, usedPrep, usedLibrary, usedLayout, adaptation } = await composeLessonDoc(part === "corrige" ? { ...o, includeAnswers: true } : o);
+  const data = await renderPart(doc, part, o.format, { school: o.schoolName, teacher: o.teacherName, date: o.lesson.date });
+  if (!data) throw notFound(part === "evaluation" ? "Cette leçon n'a pas encore d'évaluation" : "Rien à corriger pour cette leçon");
   const slug = node.title.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\w]+/g, "-").replace(/^-|-$/g, "").slice(0, 50);
   // Nom imprévisible : la fiche personnelle n'est accessible qu'avec le lien reçu.
   const stored = await storeFile(
-    `fiche-${slug}-${o.lesson.date}-${crypto.randomBytes(8).toString("hex")}.${o.format}`,
+    `${part}-${slug}-${o.lesson.date}-${crypto.randomBytes(8).toString("hex")}.${o.format}`,
     data,
     o.format === "pdf" ? "application/pdf" : "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   );
   const saved = await GeneratedDocument.create({ teacherId: o.teacherId, lessonId: o.lesson._id, url: stored.url, key: stored.key, sizeBytes: stored.sizeBytes, format: o.format, fingerprint: o.fingerprint, adaptation });
-  return { id: String(saved._id), url: stored.url, sizeBytes: stored.sizeBytes, usedPrep, usedLibrary, usedLayout, adaptation };
+  return { id: String(saved._id), url: stored.url, sizeBytes: stored.sizeBytes, usedPrep, usedLibrary, usedLayout, adaptation, part };
 }
