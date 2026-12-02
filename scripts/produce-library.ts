@@ -31,7 +31,8 @@ const limit = Number(arg("limit", "100000"));
 const maxUsd = Number(arg("max-usd", "5"));
 const concurrency = Math.max(1, Math.min(6, Number(arg("concurrency", "3"))));
 const subject = arg("subject");
-const redo = process.argv.includes("--redo");
+const redoAll = process.argv.includes("--redo");
+const redo = redoAll || process.argv.includes("--redo-weak");
 const WORKER = `local-production-${process.pid}`;
 const LOCK_MS = 3 * 3600_000;
 
@@ -55,10 +56,17 @@ const nodes = await CurriculumNode.find({ classLevel, kind: "lesson", status: "v
   .select("_id title subjectCode term order")
   .lean();
 // Avec --redo, seules les ressources validées ou publiées comptent comme faites : le reste est régénéré.
-const keep = redo ? ["APPROVED", "PUBLISHED"] : null;
-const have = new Set(
-  (await Resource.find({ nodeId: { $in: nodes.map((n) => n._id) }, type, status: keep ? { $in: keep } : { $nin: ["REJECTED", "ARCHIVED"] } }).select("nodeId").lean()).map((r) => String(r.nodeId))
-);
+const keep = redoAll ? ["APPROVED", "PUBLISHED"] : null;
+const existing = await Resource.find({ nodeId: { $in: nodes.map((n) => n._id) }, type, status: keep ? { $in: keep } : { $nin: ["REJECTED", "ARCHIVED"] } })
+  .select("nodeId status content.exercises content.assessment")
+  .lean();
+// --redo-weak : seules les fiches non validées incomplètes (sans évaluation, ou moins de 2 exercices — fiches coupées) sont refaites.
+const redoWeak = process.argv.includes("--redo-weak");
+const weak = (r: (typeof existing)[number]) => {
+  const c = r.content as { exercises?: unknown[]; assessment?: unknown[] } | undefined;
+  return ["DRAFT", "HUMAN_REVIEW"].includes(r.status) && (!c?.assessment?.length || (c?.exercises?.length ?? 0) < 2);
+};
+const have = new Set(existing.filter((r) => !(redoWeak && weak(r))).map((r) => String(r.nodeId)));
 const todo = nodes
   .filter((n) => !have.has(String(n._id)))
   .sort((a, b) => (a.term ?? 9) - (b.term ?? 9) || a.subjectCode.localeCompare(b.subjectCode) || a.order - b.order)
